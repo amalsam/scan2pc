@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>scan2pc</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <main>
+    <header>
+      <p class="brand">scan2pc</p>
+      <p id="peer" class="peer">Connecting…</p>
+    </header>
+
+    <section id="notice" class="notice" role="status" aria-live="polite">
+      <h1 id="title">Connecting to your PC</h1>
+      <p id="detail">This takes a moment.</p>
+    </section>
+
+    <div id="overall" class="overall" hidden>
+      <div class="bar"><div id="overall-fill" class="fill"></div></div>
+      <p id="overall-text"></p>
+    </div>
+
+    <ul id="files" class="files"></ul>
+  </main>
+
+  <footer>
+    <input id="picker" type="file" multiple hidden>
+    <button id="choose" class="primary" type="button" hidden>Choose files</button>
+    <button id="cancel" class="secondary" type="button" hidden>Cancel</button>
+  </footer>
+
+  <noscript>Turn on JavaScript in Safari's settings to send files.</noscript>
+  <script src="/app.js"></script>
+</body>
+</html>

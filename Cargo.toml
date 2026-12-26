@@ -1,0 +1,45 @@
+[package]
+name = "scan2pc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Send files from an iPhone to a Windows PC over local Wi-Fi. Scan a QR code, no phone app needed."
+license = "MIT"
+repository = "https://github.com/amalsam/scan2pc"
+readme = "README.md"
+keywords = ["file-transfer", "iphone", "windows", "qr-code", "local-network"]
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
+directories = "6"
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+getrandom = "0.3"
+if-addrs = "0.16"
+open = "5"
+parking_lot = "0.12"
+qrcode = { version = "0.15", default-features = false }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.55", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+futures-util = "0.3"
+tempfile = "3"
+tokio-tungstenite = "0.29"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+assert_is_empty = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
