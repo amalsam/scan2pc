@@ -10,7 +10,7 @@ Scan a QR code, pick files, done. There is nothing to install on the phone.
 
 ## Use it
 
-1. Get `scan2pc.exe`: open the latest successful run under [Actions](https://github.com/amalsam/scan2pc/actions) and download **scan2pc-windows** (needs a GitHub login), or [build it yourself](#build-it).
+1. Download `scan2pc.exe` from [Releases](https://github.com/amalsam/scan2pc/releases), or [build it yourself](#build-it).
 2. Start it. When Windows Firewall asks, allow it on **private networks**.
 3. Connect the PC and the phone to the same Wi-Fi, or connect the PC to the phone's hotspot.
 4. Scan the QR code with the iPhone's camera, open the link, and choose files.

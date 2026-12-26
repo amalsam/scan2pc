@@ -1,0 +1,42 @@
+name: Release
+
+# Started by hand: Actions > Release > Run workflow.
+# Publishes the version written in Cargo.toml.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+        env:
+          # So that the exe runs without the Visual C++ runtime.
+          RUSTFLAGS: -C target-feature=+crt-static
+      - name: Package
+        run: |
+          mkdir dist
+          cp target/release/scan2pc.exe dist/
+          cp LICENSE dist/LICENSE.txt
+          cd dist
+          7z a scan2pc-windows.zip scan2pc.exe LICENSE.txt
+          sha256sum scan2pc.exe scan2pc-windows.zip > SHA256SUMS.txt
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          gh release create "v$version" \
+            dist/scan2pc.exe dist/scan2pc-windows.zip dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" \
+            --title "scan2pc $version" \
+            --notes-file .github/release-notes.md
