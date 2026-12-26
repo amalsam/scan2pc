@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,7 +15,8 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use crate::{
-    protocol::{OfferedFile, Resume},
+    download,
+    protocol::{OfferedFile, Resume, SharedFile},
     secret::Secret,
     storage::{FileName, PartFile},
 };
@@ -60,6 +61,34 @@ pub struct TransferView {
     pub phase: Phase,
 }
 
+/// How far a file is on its way to the phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareState {
+    /// The phone shows it, and nobody has saved it yet.
+    Waiting,
+    Sending {
+        sent: u64,
+    },
+    Sent,
+}
+
+/// What the window shows about a file for the phone.
+#[derive(Debug, Clone)]
+pub struct ShareView {
+    pub id: TransferId,
+    pub device: String,
+    pub name: String,
+    pub size: u64,
+    pub state: ShareState,
+}
+
+/// A phone that files can be sent to.
+#[derive(Clone)]
+pub struct Recipient {
+    pub label: String,
+    session: Arc<Session>,
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum OfferError {
     #[error("choose at least one file")]
@@ -74,7 +103,10 @@ pub enum OfferError {
 /// screen can pick up where it stopped.
 pub struct Session {
     key: Secret,
+    /// Newer sessions have higher numbers.
+    number: u64,
     device: String,
+    pub(crate) shares_changed: watch::Sender<()>,
     newest_connection: watch::Sender<()>,
     /// Held by the phone's current connection.
     pub(crate) incoming: tokio::sync::Mutex<Option<Incoming>>,
@@ -84,6 +116,10 @@ impl Session {
     #[must_use]
     pub const fn key(&self) -> &Secret {
         &self.key
+    }
+
+    fn is_connected(&self) -> bool {
+        self.incoming.try_lock().is_err()
     }
 
     /// Asks older connections of this phone to let go of `incoming`. The
@@ -184,12 +220,29 @@ struct Transfer {
     last_activity: Instant,
 }
 
+struct Share {
+    view: ShareView,
+    /// Whoever knows this may download the file.
+    key: Secret,
+    path: PathBuf,
+    session: Arc<Session>,
+}
+
 struct State {
     pair_code: PairCode,
     sessions: HashMap<Secret, (Arc<Session>, Instant)>,
     transfers: Vec<Transfer>,
+    shares: Vec<Share>,
     next_id: u64,
     folder: PathBuf,
+}
+
+impl State {
+    const fn take_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
 }
 
 type Listener = Box<dyn Fn(Event) + Send + Sync>;
@@ -217,6 +270,7 @@ impl Hub {
                 pair_code: PairCode::new(),
                 sessions: HashMap::new(),
                 transfers: Vec::new(),
+                shares: Vec::new(),
                 next_id: 1,
                 folder,
             }),
@@ -273,6 +327,8 @@ impl Hub {
             state.pair_code = PairCode::new();
             let session = Arc::new(Session {
                 key: Secret::random(),
+                number: state.take_id(),
+                shares_changed: watch::Sender::new(()),
                 device: clean_device(device),
                 newest_connection: watch::Sender::new(()),
                 incoming: tokio::sync::Mutex::new(None),
@@ -320,8 +376,7 @@ impl Hub {
             .collect();
 
         let mut state = self.state.lock();
-        let id = TransferId(state.next_id);
-        state.next_id += 1;
+        let id = TransferId(state.take_id());
         let (phase, watcher) = watch::channel(Phase::Pending);
         let incoming = Incoming {
             id,
@@ -426,8 +481,143 @@ impl Hub {
     }
 
     pub fn clear_finished(&self) {
-        let mut state = self.state.lock();
-        state.transfers.retain(|t| !t.view.phase.is_over());
+        {
+            let mut state = self.state.lock();
+            state.transfers.retain(|t| !t.view.phase.is_over());
+        }
+        self.remove_shares(|share| share.view.state == ShareState::Sent);
+    }
+
+    /// Phones that files can go to now. Without any connected phone, that is
+    /// the one paired last, which sees the files when its page is opened again.
+    #[must_use]
+    pub fn recipients(&self) -> Vec<Recipient> {
+        let mut sessions: Vec<_> = {
+            let state = self.state.lock();
+            let sessions = state.sessions.values();
+            sessions.map(|(session, _)| Arc::clone(session)).collect()
+        };
+        sessions.sort_by_key(|session| session.number);
+        if sessions.iter().any(|session| session.is_connected()) {
+            sessions.retain(|session| session.is_connected());
+        } else {
+            sessions.drain(..sessions.len().saturating_sub(1));
+        }
+
+        let mut recipients: Vec<Recipient> = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            let twins = recipients
+                .iter()
+                .filter(|other| other.session.device == session.device)
+                .count();
+            let label = match twins {
+                0 => session.device.clone(),
+                twins => format!("{} {}", session.device, twins + 1),
+            };
+            recipients.push(Recipient { label, session });
+        }
+        recipients
+    }
+
+    /// Shows files on the phone, ready to be saved there. Returns how many
+    /// were left out, because they are folders or cannot be read.
+    pub fn share(&self, recipient: &Recipient, paths: &[PathBuf]) -> usize {
+        let session = &recipient.session;
+        let files: Vec<_> = paths
+            .iter()
+            .filter_map(|path| {
+                let metadata = std::fs::metadata(path)
+                    .ok()
+                    .filter(std::fs::Metadata::is_file)?;
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                Some((path, name, metadata.len()))
+            })
+            .collect();
+        let skipped = paths.len() - files.len();
+        {
+            let mut state = self.state.lock();
+            for (path, name, size) in files {
+                let id = TransferId(state.take_id());
+                state.shares.push(Share {
+                    view: ShareView {
+                        id,
+                        device: session.device.clone(),
+                        name,
+                        size,
+                        state: ShareState::Waiting,
+                    },
+                    key: Secret::random(),
+                    path: path.clone(),
+                    session: Arc::clone(session),
+                });
+            }
+        }
+        session.shares_changed.send_replace(());
+        self.notify(Event::Changed);
+        skipped
+    }
+
+    /// Takes a file back. A download that is under way still finishes.
+    pub fn unshare(&self, id: TransferId) {
+        self.remove_shares(|share| share.view.id == id);
+    }
+
+    fn remove_shares(&self, remove: impl Fn(&Share) -> bool) {
+        let removed: Vec<_> = {
+            let mut state = self.state.lock();
+            state.shares.extract_if(.., |share| remove(share)).collect()
+        };
+        for share in &removed {
+            share.session.shares_changed.send_replace(());
+        }
+        self.notify(Event::Changed);
+    }
+
+    /// Oldest first.
+    #[must_use]
+    pub fn shares(&self) -> Vec<ShareView> {
+        let state = self.state.lock();
+        state.shares.iter().map(|s| s.view.clone()).collect()
+    }
+
+    pub(crate) fn shared_with(&self, session: &Arc<Session>) -> Vec<SharedFile> {
+        let state = self.state.lock();
+        let shares = state.shares.iter();
+        shares
+            .filter(|share| Arc::ptr_eq(&share.session, session))
+            .map(|share| SharedFile {
+                key: share.key.as_str().to_owned(),
+                name: share.view.name.clone(),
+                size: share.view.size,
+                image: download::image_type(Path::new(&share.view.name)).is_some(),
+                sent: share.view.state == ShareState::Sent,
+            })
+            .collect()
+    }
+
+    pub(crate) fn shared_file(&self, key: &str) -> Option<(TransferId, PathBuf)> {
+        let state = self.state.lock();
+        let share = state.shares.iter().find(|share| share.key.matches(key))?;
+        Some((share.view.id, share.path.clone()))
+    }
+
+    /// Records progress. A file that was sent once stays sent.
+    pub(crate) fn set_share_state(&self, id: TransferId, next: ShareState) {
+        {
+            let mut state = self.state.lock();
+            let Some(share) = state
+                .shares
+                .iter_mut()
+                .find(|s| s.view.id == id && s.view.state != ShareState::Sent)
+            else {
+                return;
+            };
+            share.view.state = next;
+            if next == ShareState::Sent {
+                share.session.shares_changed.send_replace(());
+            }
+        }
+        self.notify(Event::Changed);
     }
 
     #[must_use]
@@ -440,6 +630,7 @@ impl Hub {
         let (sessions, active) = {
             let mut state = self.state.lock();
             let sessions = std::mem::take(&mut state.sessions);
+            state.shares.clear();
             (sessions, active_ids(&state))
         };
         for id in active {
@@ -478,14 +669,17 @@ impl Hub {
             let State {
                 sessions,
                 transfers,
+                shares,
                 ..
             } = &mut *state;
             sessions.retain(|_, (session, last_seen)| {
                 last_seen.elapsed() < SESSION_LIFETIME
+                    || session.is_connected()
                     || transfers
                         .iter()
                         .any(|t| Arc::ptr_eq(&t.session, session) && !t.view.phase.is_over())
             });
+            shares.retain(|share| sessions.contains_key(share.session.key()));
             (unanswered, stalled)
         };
         for id in unanswered {

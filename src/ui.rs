@@ -1,8 +1,9 @@
-//! The desktop window: the QR code, requests to answer, and transfers.
+//! The desktop window: the QR code, requests to answer, files to send, and transfers.
 
 use std::{
     io,
     net::Ipv4Addr,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -12,10 +13,11 @@ use eframe::egui::{
     Id, Layout, Margin, Modal, ProgressBar, RichText, ScrollArea, TextureHandle, TextureOptions,
     Ui, UserAttentionType, Vec2, ViewportBuilder, ViewportCommand, load::SizedTexture,
 };
+use parking_lot::Mutex;
 use qrcode::{EcLevel, QrCode};
 
 use crate::{
-    hub::{Event, Hub, Phase, TransferView},
+    hub::{Event, Hub, Phase, Recipient, ShareState, ShareView, TransferView},
     net::{self, Address},
     settings::Settings,
 };
@@ -37,7 +39,7 @@ pub fn run(hub: Arc<Hub>, port: io::Result<u16>) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("scan2pc")
-            .with_inner_size([440.0, 700.0])
+            .with_inner_size([440.0, 760.0])
             .with_min_inner_size([360.0, 520.0]),
         ..Default::default()
     };
@@ -77,6 +79,11 @@ struct App {
     chosen: Option<Ipv4Addr>,
     /// The QR code on screen, and the link that it holds.
     qr: Option<(String, TextureHandle)>,
+    /// Files picked for a phone, on their way out of the file dialog or still
+    /// waiting for a choice between phones.
+    outbox: Arc<Mutex<Vec<PathBuf>>>,
+    /// Why the last files were not sent.
+    notice: Option<String>,
 }
 
 impl App {
@@ -88,6 +95,8 @@ impl App {
             addresses_read: Instant::now(),
             chosen: None,
             qr: None,
+            outbox: Arc::default(),
+            notice: None,
         }
     }
 
@@ -197,11 +206,104 @@ impl App {
         });
     }
 
+    fn send_section(&mut self, ui: &mut Ui, recipients: &[Recipient]) {
+        let text = match recipients {
+            [only] => format!("Send files to {}", only.label),
+            _ => "Send files to a phone".to_owned(),
+        };
+        let size = Vec2::new(ui.available_width(), 34.0);
+        let clicked = ui
+            .add_enabled_ui(!recipients.is_empty(), |ui| {
+                ui.add_sized(size, Button::new(text))
+            })
+            .inner
+            .on_hover_text("You can also drop files on this window")
+            .on_disabled_hover_text("Scan the code with your phone first")
+            .clicked();
+        if clicked {
+            self.notice = None;
+            self.pick_files(ui.ctx().clone());
+        }
+        if let Some(notice) = &self.notice {
+            ui.label(notice);
+        }
+    }
+
+    fn pick_files(&self, ctx: Context) {
+        let outbox = Arc::clone(&self.outbox);
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new().set_title("Which files should go to the phone?");
+            if let Some(files) = dialog.pick_files() {
+                outbox.lock().extend(files);
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn take_dropped_files(&mut self, ctx: &Context, recipients: &[Recipient]) {
+        let dropped: Vec<_> = ctx.input(|input| {
+            let files = input.raw.dropped_files.iter();
+            files.map(|file| file.path().to_owned()).collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        if recipients.is_empty() {
+            self.notice = Some("Scan the code with your phone first, then drop again.".to_owned());
+        } else {
+            self.notice = None;
+            self.outbox.lock().extend(dropped);
+        }
+    }
+
+    /// Sends what was picked, after asking which phone if there are several.
+    fn empty_outbox(&mut self, ctx: &Context, recipients: &[Recipient]) {
+        let count = self.outbox.lock().len();
+        if count == 0 {
+            return;
+        }
+        let chosen = match recipients {
+            [] => None,
+            [only] => Some(only),
+            several => {
+                let mut chosen = None;
+                let mut cancelled = false;
+                Modal::new(Id::unique("recipient"))
+                    .frame(dialog_frame(ctx))
+                    .show(ctx, |ui| {
+                        ui.set_width(280.0);
+                        ui.label(RichText::new("Send to which phone?").size(18.0).strong());
+                        let size = Vec2::new(ui.available_width(), 36.0);
+                        for recipient in several {
+                            if ui.add_sized(size, Button::new(&recipient.label)).clicked() {
+                                chosen = Some(recipient);
+                            }
+                        }
+                        cancelled = ui.button("Cancel").clicked();
+                    });
+                if chosen.is_none() && !cancelled {
+                    return;
+                }
+                chosen
+            }
+        };
+        let paths = std::mem::take(&mut *self.outbox.lock());
+        if let Some(recipient) = chosen {
+            let skipped = self.hub.share(recipient, &paths);
+            self.notice = (skipped > 0).then(|| {
+                "Folders can't be sent. Zip them first, or pick the files inside.".to_owned()
+            });
+        }
+    }
+
     fn transfers_section(&self, ui: &mut Ui, transfers: &[TransferView]) {
+        let shares = self.hub.shares();
+        let finished = transfers.iter().any(|t| t.phase.is_over())
+            || shares.iter().any(|s| s.state == ShareState::Sent);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Transfers").strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if transfers.iter().any(|t| t.phase.is_over()) && ui.button("Clear").clicked() {
+                if finished && ui.button("Clear").clicked() {
                     self.hub.clear_finished();
                 }
                 let phones = self.hub.paired_phones();
@@ -215,14 +317,27 @@ impl App {
                 }
             });
         });
-        if transfers.is_empty() {
-            ui.weak("Files you receive will show up here.");
+        if transfers.is_empty() && shares.is_empty() {
+            ui.weak("Files you send and receive will show up here.");
         }
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for transfer in transfers.iter().rev() {
-                    self.transfer_row(ui, transfer);
+                // Both lists are in order, so merge them, newest first.
+                let mut transfers = transfers.iter().rev().peekable();
+                let mut shares = shares.iter().rev().peekable();
+                loop {
+                    match (transfers.peek(), shares.peek()) {
+                        (Some(transfer), share) if share.is_none_or(|s| s.id < transfer.id) => {
+                            self.transfer_row(ui, transfer);
+                            transfers.next();
+                        }
+                        (_, Some(share)) => {
+                            self.share_row(ui, share);
+                            shares.next();
+                        }
+                        _ => break,
+                    }
                 }
             });
     }
@@ -263,9 +378,54 @@ impl App {
             });
     }
 
+    fn share_row(&self, ui: &mut Ui, share: &ShareView) {
+        Frame::group(ui.style())
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match share.state {
+                            ShareState::Waiting => {
+                                if ui.button("Take back").clicked() {
+                                    self.hub.unshare(share.id);
+                                }
+                            }
+                            ShareState::Sending { .. } => {
+                                ui.weak("Sending");
+                            }
+                            ShareState::Sent => {
+                                ui.colored_label(success(ui), "Sent");
+                            }
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let name = RichText::new(&share.name).strong();
+                            ui.add(egui::Label::new(name).truncate());
+                        });
+                    });
+                });
+                let (total, device) = (size(share.size), &share.device);
+                match share.state {
+                    ShareState::Waiting => {
+                        ui.weak(format!("{total}. Tap Save on the {device}."));
+                    }
+                    ShareState::Sending { sent } => {
+                        ui.add(
+                            ProgressBar::new(fraction(sent, share.size))
+                                .desired_height(8.0)
+                                .fill(ACCENT),
+                        );
+                        ui.weak(format!("{} of {total} to {device}", size(sent)));
+                    }
+                    ShareState::Sent => {
+                        ui.weak(format!("{total} to {device}"));
+                    }
+                }
+            });
+    }
+
     fn request_dialog(&self, ctx: &Context, request: &TransferView) {
-        let frame = Frame::popup(&ctx.global_style()).inner_margin(Margin::same(20));
-        let modal = Modal::new(Id::unique(("request", request.id))).frame(frame);
+        let modal = Modal::new(Id::unique(("request", request.id))).frame(dialog_frame(ctx));
         modal.show(ctx, |ui| {
             ui.set_width(320.0);
             let count = request.files.len();
@@ -312,6 +472,8 @@ impl eframe::App for App {
         ui.ctx().request_repaint_after(LOOK_FOR_NETWORKS_EVERY);
 
         let transfers = self.hub.transfers();
+        let recipients = self.hub.recipients();
+        self.take_dropped_files(ui.ctx(), &recipients);
         CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).inner_margin(Margin::same(20)))
             .show(ui, |ui| {
@@ -319,11 +481,14 @@ impl eframe::App for App {
                 ui.add_space(8.0);
                 ui.separator();
                 self.folder_section(ui);
+                self.send_section(ui, &recipients);
                 ui.separator();
                 self.transfers_section(ui, &transfers);
             });
         if let Some(request) = transfers.iter().find(|t| t.phase == Phase::Pending) {
             self.request_dialog(ui.ctx(), request);
+        } else {
+            self.empty_outbox(ui.ctx(), &recipients);
         }
     }
 }
@@ -336,15 +501,24 @@ fn title(transfer: &TransferView) -> RichText {
     RichText::new(text).strong()
 }
 
+fn dialog_frame(ctx: &Context) -> Frame {
+    Frame::popup(&ctx.global_style()).inner_margin(Margin::same(20))
+}
+
+fn success(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(0x4f, 0xd1, 0x9a)
+    } else {
+        ACCENT
+    }
+}
+
 fn outcome(ui: &Ui, phase: &Phase) -> (&'static str, Color32) {
     let quiet = ui.visuals().weak_text_color();
     match phase {
         Phase::Pending => ("Waiting", quiet),
         Phase::Receiving => ("Receiving", quiet),
-        Phase::Completed if ui.visuals().dark_mode => {
-            ("Saved", Color32::from_rgb(0x4f, 0xd1, 0x9a))
-        }
-        Phase::Completed => ("Saved", ACCENT),
+        Phase::Completed => ("Saved", success(ui)),
         Phase::Rejected => ("Rejected", quiet),
         Phase::Cancelled => ("Cancelled", quiet),
         Phase::Failed(_) => ("Failed", BAD),

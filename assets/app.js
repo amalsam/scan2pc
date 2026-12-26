@@ -79,8 +79,50 @@ function showOverall() {
   $("overall-text").textContent = `${bytes(done)} of ${bytes(total)}`;
 }
 
+function link(label, className, address) {
+  const anchor = document.createElement("a");
+  anchor.className = className;
+  anchor.textContent = label;
+  anchor.href = address;
+  return anchor;
+}
+
+function showShared(files) {
+  $("shared").hidden = !files.length;
+  $("photo-hint").hidden = !files.some((file) => file.image);
+  $("shared-files").replaceChildren(...files.map((file) => {
+    const row = document.createElement("li");
+    const about = document.createElement("div");
+    about.className = "about";
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = file.name;
+    const state = document.createElement("span");
+    state.className = "state";
+    state.classList.toggle("saved", file.sent);
+    state.textContent = file.sent ? "Sent" : bytes(file.size);
+    about.append(name, state);
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    const address = `${file.key}/${encodeURIComponent(file.name)}`;
+    if (file.image) {
+      const view = link("View", "view", `/view/${address}`);
+      // Leaving this page would close the connection to the PC.
+      view.target = "_blank";
+      view.rel = "noopener";
+      actions.append(view);
+    }
+    const save = link("Save", "save", `/get/${address}`);
+    save.download = file.name;
+    actions.append(save);
+    row.append(about, actions);
+    return row;
+  }));
+}
+
 function showReady() {
-  say("Ready to send", "Pick photos, videos or any other files.");
+  say("Send to your PC", "Pick photos, videos or any other files.");
   buttons({ choose: "Choose files" });
 }
 
@@ -117,6 +159,7 @@ function scanAgain(title) {
   $("peer").textContent = "Not connected";
   $("overall").hidden = true;
   $("files").replaceChildren();
+  showShared([]);
   say(title, "Open your Camera and scan the QR code on your PC again.", true);
   buttons({});
 }
@@ -183,6 +226,7 @@ function hear(message) {
       if (!transfer) return;
       transfer.saved[message.index] = true;
       return showFile(message.index);
+    case "shared": return showShared(message.files);
     case "completed": return finish("All done", "Your files are saved on your PC.");
     case "rejected": return finish("Not accepted", "The PC turned this down, or nobody answered in time.", true);
     case "cancelled": return finish("Cancelled", "Files that show Saved are on your PC. The rest were not sent.", true);

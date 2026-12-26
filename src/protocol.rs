@@ -58,6 +58,21 @@ pub enum ToPhone<'a> {
     Failed {
         reason: &'a str,
     },
+    /// Every file that the PC offers to this phone. Replaces earlier lists.
+    Shared {
+        files: Vec<SharedFile>,
+    },
+}
+
+/// The phone downloads it from `/get/{key}/{name}`.
+#[derive(Debug, Serialize)]
+pub struct SharedFile {
+    pub key: String,
+    pub name: String,
+    pub size: u64,
+    /// Can also be opened at `/view/{key}/{name}`.
+    pub image: bool,
+    pub sent: bool,
 }
 
 /// Where an interrupted transfer stands after a reconnect.

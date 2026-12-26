@@ -61,6 +61,28 @@ p, h1 { margin: 0; }
   white-space: nowrap;
 }
 
+h2 { margin: 0 0 10px; font-size: 20px; letter-spacing: -0.01em; }
+.shared { padding-top: 32px; }
+.shared p { margin-top: 10px; color: var(--muted); font-size: 15px; }
+.shared li { align-items: center; }
+.about { min-width: 0; }
+.about .name, .about .state { display: block; }
+.actions { display: flex; flex: none; gap: 8px; }
+.actions a {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 12px;
+  background: var(--page);
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: none;
+}
+.actions a.save { background: var(--accent); color: var(--on-accent); }
+.actions a:active { opacity: 0.75; }
+.actions a:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
 .notice { padding: 40px 0 24px; }
 .notice h1 {
   font-size: 30px;

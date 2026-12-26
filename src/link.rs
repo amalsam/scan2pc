@@ -16,6 +16,7 @@ use axum::{
 use tokio::{net::TcpListener, sync::watch, time::Instant};
 
 use crate::{
+    download,
     hub::{Hub, Incoming, Phase, Session},
     protocol::{FromPhone, ToPhone},
 };
@@ -78,6 +79,8 @@ fn router(hub: Arc<Hub>) -> Router {
             get(|| async { page(CSS, include_str!("../assets/app.css")) }),
         )
         .route("/link", get(upgrade))
+        .route("/get/{key}/{name}", get(download::save))
+        .route("/view/{key}/{name}", get(download::view))
         .with_state(hub)
 }
 
@@ -186,6 +189,10 @@ async fn converse(
     };
     send(socket, &welcome).await?;
 
+    // Marked as changed, so that the first list goes out right away.
+    let mut shares = session.shares_changed.subscribe();
+    shares.mark_changed();
+
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut last_heard = Instant::now();
     loop {
@@ -206,6 +213,10 @@ async fn converse(
                     Message::Close(_) => return Ok(()),
                     Message::Ping(_) | Message::Pong(_) => {}
                 }
+            }
+            Ok(()) = shares.changed() => {
+                let files = hub.shared_with(session);
+                send(socket, &ToPhone::Shared { files }).await?;
             }
             phase = next_phase(&mut active) => {
                 report(socket, &phase).await?;

@@ -1,14 +1,22 @@
 //! Talks to the real listener the way the phone page does.
 
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use scan2pc::{
-    hub::{Hub, Phase, TransferView},
+    hub::{Hub, Phase, ShareState, TransferView},
     link,
 };
 use serde_json::{Value, json};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
 struct Pc {
@@ -110,7 +118,11 @@ impl Phone {
     }
 
     async fn expect(&mut self, kind: &str) -> Value {
-        let message = self.hear().await;
+        let mut message = self.hear().await;
+        // The empty list that every connection starts with.
+        if kind != "shared" && message == json!({"type": "shared", "files": []}) {
+            message = self.hear().await;
+        }
         assert_eq!(message["type"], kind, "{message}");
         message
     }
@@ -279,4 +291,127 @@ async fn sending_too_much_fails_the_transfer() {
     phone.expect("failed").await;
     phone.offer(&[("b.txt", 1)]).await;
     assert!(pc.names().is_empty());
+}
+
+/// Downloads like a browser does, and returns the headers and the body.
+async fn get(pc: &Pc, path: &str, extra: &str) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(pc.address).await.expect("connect");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: pc\r\nConnection: close\r\n{extra}\r\n");
+    stream.write_all(request.as_bytes()).await.expect("send");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.expect("read");
+    let split = response
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .expect("headers");
+    let head = String::from_utf8_lossy(&response[..split]).to_lowercase();
+    (head, response.split_off(split + 4))
+}
+
+fn shared_file(folder: &Path, name: &str, content: &[u8]) -> PathBuf {
+    let path = folder.join(name);
+    std::fs::write(&path, content).expect("write");
+    path
+}
+
+#[tokio::test]
+async fn the_phone_can_save_files_from_the_pc() {
+    let pc = Pc::start().await;
+    let elsewhere = tempfile::tempdir().expect("temp dir");
+    let song: Vec<u8> = (0..700_000_u32).map(|n| (n % 253) as u8).collect();
+    let song_path = shared_file(elsewhere.path(), "പാട്ട് 1.mp3", &song);
+    let photo_path = shared_file(elsewhere.path(), "photo.JPG", b"picture");
+    let empty_path = shared_file(elsewhere.path(), "empty.txt", b"");
+
+    let (mut phone, _) = Phone::pair(&pc).await;
+    assert_eq!(phone.expect("shared").await["files"], json!([]));
+    let [recipient] = pc.hub.recipients().try_into().ok().expect("one phone");
+    let paths = [
+        song_path,
+        photo_path,
+        empty_path,
+        elsewhere.path().to_owned(),
+    ];
+    assert_eq!(
+        pc.hub.share(&recipient, &paths),
+        1,
+        "the folder is left out"
+    );
+
+    let list = phone.expect("shared").await;
+    let link = |kind: &str, index: usize| {
+        let key = list["files"][index]["key"].as_str().expect("key");
+        format!("/{kind}/{key}/x")
+    };
+    assert_eq!(list["files"][0]["name"], "പാട്ട് 1.mp3");
+    assert_eq!(list["files"][0]["image"], false);
+    assert_eq!(list["files"][1]["image"], true);
+
+    let (head, body) = get(&pc, &link("get", 0), "").await;
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("content-length: 700000"), "{head}");
+    assert!(
+        head.contains("attachment; filename*=utf-8''%e0%b4"),
+        "{head}"
+    );
+    assert!(body == song);
+    let list_now = phone.expect("shared").await;
+    assert_eq!(list_now["files"][0]["sent"], true);
+    assert_eq!(pc.hub.shares()[0].state, ShareState::Sent);
+
+    // Only pictures can be viewed, and only the known kinds.
+    let (head, _) = get(&pc, &link("view", 0), "").await;
+    assert!(head.starts_with("http/1.1 404"), "{head}");
+    let (head, body) = get(&pc, &link("view", 1), "").await;
+    assert!(head.contains("content-type: image/jpeg"), "{head}");
+    assert_eq!(body, b"picture");
+    get(&pc, &link("get", 2), "").await;
+    assert!(pc.hub.shares().iter().all(|s| s.state == ShareState::Sent));
+}
+
+#[tokio::test]
+async fn an_interrupted_download_can_resume() {
+    let pc = Pc::start().await;
+    let elsewhere = tempfile::tempdir().expect("temp dir");
+    let path = shared_file(elsewhere.path(), "a.txt", b"halfdone");
+    let (mut phone, _) = Phone::pair(&pc).await;
+    phone.expect("shared").await;
+    pc.hub.share(&pc.hub.recipients()[0], &[path]);
+    let list = phone.expect("shared").await;
+    let link = format!("/get/{}/x", list["files"][0]["key"].as_str().expect("key"));
+
+    let (head, body) = get(&pc, &link, "Range: bytes=0-3\r\n").await;
+    assert!(head.starts_with("http/1.1 206"), "{head}");
+    assert_eq!(body, b"half");
+    assert_eq!(pc.hub.shares()[0].state, ShareState::Waiting);
+    let (_, body) = get(&pc, &link, "Range: bytes=4-\r\n").await;
+    assert_eq!(body, b"done");
+    assert_eq!(pc.hub.shares()[0].state, ShareState::Sent);
+}
+
+#[tokio::test]
+async fn files_are_only_there_for_the_chosen_phone_while_shared() {
+    let pc = Pc::start().await;
+    let elsewhere = tempfile::tempdir().expect("temp dir");
+    let path = shared_file(elsewhere.path(), "a.txt", b"secret");
+    let (mut first, _) = Phone::pair(&pc).await;
+    let (mut second, _) = Phone::pair(&pc).await;
+    first.expect("shared").await;
+    second.expect("shared").await;
+    let recipients = pc.hub.recipients();
+    let labels: Vec<_> = recipients.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["iPhone", "iPhone 2"]);
+
+    pc.hub.share(&recipients[1], std::slice::from_ref(&path));
+    let list = second.expect("shared").await;
+    let link = format!("/get/{}/x", list["files"][0]["key"].as_str().expect("key"));
+    let (head, _) = get(&pc, "/get/guess/a.txt", "").await;
+    assert!(head.starts_with("http/1.1 404"), "{head}");
+    // The next thing that the first phone hears is about its own offer.
+    first.offer(&[("b.txt", 1)]).await;
+
+    pc.hub.unshare(pc.hub.shares()[0].id);
+    assert_eq!(second.expect("shared").await["files"], json!([]));
+    let (head, _) = get(&pc, &link, "").await;
+    assert!(head.starts_with("http/1.1 404"), "{head}");
 }
